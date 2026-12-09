@@ -47,20 +47,16 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y \
-            curl unzip jq g++ make file
+          sudo apt-get install -y curl unzip jq g++ make file
 
-      - name: Install Android NDK
+      - name: Install Android NDK r26d
         shell: bash
         run: |
           set -euo pipefail
-
           NDK_VERSION=r26d
-
           curl --fail --location --retry 3 \
             "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip" \
             -o ndk.zip
-
           unzip -q ndk.zip
           echo "ANDROID_NDK_HOME=$PWD/android-ndk-${NDK_VERSION}" >> "$GITHUB_ENV"
 
@@ -68,9 +64,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           test -s net-hash.txt
-
           EXPECTED_HASH="$(tr -d '[:space:]' < net-hash.txt)"
           EXPECTED_HASH="${EXPECTED_HASH^^}"
 
@@ -80,29 +74,23 @@ jobs:
           fi
 
           echo "Required network SHA-256: $EXPECTED_HASH"
-
           API="https://api.github.com/repos/PGG106/Alexandria-networks/releases?per_page=100"
-
           curl --fail --location --retry 5 \
             -H "Accept: application/vnd.github+json" \
             "$API" -o releases.json
 
           MATCHED=false
-
           while IFS=$'\t' read -r TAG URL; do
             [[ -n "$URL" ]] || continue
-
             echo "Checking network release: $TAG"
 
-            if ! curl --fail --location --silent --show-error \
-              --retry 2 "$URL" -o candidate.nnue; then
+            if ! curl --fail --location --silent --show-error --retry 2 "$URL" -o candidate.nnue; then
               echo "Download failed for $TAG; trying next release."
               continue
             fi
 
             ACTUAL_HASH="$(sha256sum candidate.nnue | awk '{print toupper($1)}')"
             SIZE="$(stat -c '%s' candidate.nnue)"
-
             echo "Release: $TAG"
             echo "Size: $SIZE bytes"
             echo "SHA-256: $ACTUAL_HASH"
@@ -113,7 +101,6 @@ jobs:
               MATCHED=true
               break
             fi
-
             rm -f candidate.nnue
           done < <(
             jq -r '
@@ -128,7 +115,7 @@ jobs:
 
           if [[ "$MATCHED" != true ]]; then
             echo "::error::No nn.net asset among the first 100 releases matches net-hash.txt."
-            echo "::error::Do not bypass the hash check. Check the network release history and asset filenames."
+            echo "::error::Do not bypass the hash check; inspect the network release history and asset filenames."
             exit 1
           fi
 
@@ -145,7 +132,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           if ! grep -q 'constexpr_round' src/nnue.h; then
             sed -i '/#pragma once/a constexpr double constexpr_round(double x) { return x >= 0.0 ? (double)(long long)(x + 0.5) : (double)(long long)(x - 0.5); }' src/nnue.h
             sed -i 's/std::round(/constexpr_round(/g' src/nnue.h
@@ -155,22 +141,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           g++ -funroll-loops -O3 -fno-exceptions \
             -std=c++23 -DNDEBUG \
             -o tools/preprocess tools/preprocess.cpp -pthread
-
           test -x tools/preprocess
 
       - name: Preprocess and verify network
         shell: bash
         run: |
           set -euo pipefail
-
           rm -f processed.net
-
           ./tools/preprocess nn.net processed.net
-
           test -s processed.net
           stat -c '%n: %s bytes' processed.net
 
@@ -178,13 +159,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           export CXX="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang++"
 
           make -j2 build=arm64 \
             CXX="$CXX" \
             NATIVE="-march=armv8-a" \
-            CXXFLAGS="-funroll-loops -O3 -fno-exceptions -std=c++2b -DNDEBUG -DEVALFILE=\"processed.net\" --target=aarch64-linux-android28 -static-libstdc++" \
+            CXXFLAGS='-funroll-loops -O3 -fno-exceptions -std=c++2b -DNDEBUG -DEVALFILE=\"processed.net\" --target=aarch64-linux-android28 -static-libstdc++' \
             Alexandria
 
           mv Alexandria "Alexandria-${VERSION}-android-arm64-v8a"
@@ -193,15 +173,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           rm -rf .tmp Alexandria
-
           export CXX="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android28-clang++"
 
           make -j2 build=arm64 \
             CXX="$CXX" \
             NATIVE="-march=armv8.2-a+dotprod" \
-            CXXFLAGS="-funroll-loops -O3 -fno-exceptions -std=c++2b -DNDEBUG -DEVALFILE=\"processed.net\" --target=aarch64-linux-android28 -static-libstdc++" \
+            CXXFLAGS='-funroll-loops -O3 -fno-exceptions -std=c++2b -DNDEBUG -DEVALFILE=\"processed.net\" --target=aarch64-linux-android28 -static-libstdc++' \
             Alexandria
 
           mv Alexandria "Alexandria-${VERSION}-android-arm64-dotprod"
@@ -210,7 +188,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           for BIN in Alexandria-"${VERSION}"-android-*; do
             test -s "$BIN"
             file "$BIN"
@@ -234,11 +211,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           if gh release view android-nightly >/dev/null 2>&1; then
             gh release delete android-nightly --cleanup-tag --yes
           fi
-
           gh release create android-nightly \
             --prerelease \
             --target "$GITHUB_SHA" \
@@ -255,7 +230,6 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-
           gh release upload "$RELEASE_TAG" \
             "Alexandria-${VERSION}-android-arm64-v8a" \
             "Alexandria-${VERSION}-android-arm64-dotprod" \
