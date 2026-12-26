@@ -157,8 +157,9 @@ bool SEE(const Position* pos, const Move move, const int threshold) {
 
     // It doesn't matter if the to square is occupied or not
     Bitboard occupied = pos->Occupancy(BOTH) ^ (1ULL << from);
+    // In en passant the captured pawn isn't on the to square, so we have to remove it separately
     if (isEnpassant(move))
-        occupied ^= pos->getEpSquare();
+        occupied ^= 1ULL << (pos->side == WHITE ? to + 8 : to - 8);
 
     Bitboard attackers = AttacksTo(pos, to, occupied);
 
@@ -629,11 +630,12 @@ int Negamax(int alpha, int beta, int depth, const bool cutNode, ThreadData* td, 
     }
 
     const int pcBeta = beta + probcutBaseMargin() - probcutImprovingOffset() * improving;
+    const int pcDepth = depth - 4 - improving;
     if (  !pvNode
         && depth > 4
         && !isDecisive(beta)
         && (ttScore == SCORE_NONE || (ttBound & HFLOWER))
-        && (ttScore == SCORE_NONE || ttDepth < depth - 3 || ttScore >= pcBeta))
+        && (ttScore == SCORE_NONE || ttDepth < pcDepth + 1 || ttScore >= pcBeta))
     {
         Movepicker mp;
         Move move;
@@ -659,8 +661,8 @@ int Negamax(int alpha, int beta, int depth, const bool cutNode, ThreadData* td, 
             MakeMove<true>(move, pos, td->keyHistory);
 
             int pcScore = -Quiescence<false>(-pcBeta, -pcBeta + 1, 0, td, ss + 1);
-            if (pcScore >= pcBeta)
-                pcScore = -Negamax<false>(-pcBeta, -pcBeta + 1, depth - 4,
+            if (pcScore >= pcBeta && pcDepth > 0)
+                pcScore = -Negamax<false>(-pcBeta, -pcBeta + 1, pcDepth,
                                           !cutNode, td, ss + 1);
 
             // Take move back
@@ -669,7 +671,7 @@ int Negamax(int alpha, int beta, int depth, const bool cutNode, ThreadData* td, 
             if (pcScore >= pcBeta) {
                 StoreTTEntry(pos->getPoskey(), MoveToTT(move),
                              ScoreToTT(pcScore, ss->ply), rawEval, HFLOWER,
-                             depth - 3, pvNode, ttPv);
+                             pcDepth + 1, pvNode, ttPv);
                 return pcScore;
             }
         }
