@@ -64,7 +64,7 @@ void TTPrefetch(const ZobristKey posKey);
 
 int ScoreToTT(int score, int ply);
 
-int ScoreFromTT(int score, int ply);
+int ScoreFromTT(int score, int ply, int fiftyrule);
 
 PackedMove MoveToTT(Move move);
 

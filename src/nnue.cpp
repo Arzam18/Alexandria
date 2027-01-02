@@ -156,15 +156,14 @@ void NNUE::init()
 }
 
 // get the threat features for the given position
-ThreatFeatures NNUE::getThreatFeatures(const Position *pos)
+int NNUE::getThreatFeatures(const BoardState &state, int side, bool flip, uint16_t *indices)
 {
-    ThreatFeatures result;
-    const Bitboard occ = pos->Occupancy(BOTH);
+    int count = 0;
+    const Bitboard occ = state.occupancies[WHITE] | state.occupancies[BLACK];
     // filter kings from the targets beforehand, as they aren't valid threat targets
-    const auto kings = getPieceBB(pos, KING);
-    const bool flip[2] = {
-        get_file[KingSQ(pos, WHITE)] > 3,
-        get_file[KingSQ(pos, BLACK)] > 3};
+    const Bitboard kings = state.bitboards[WK] | state.bitboards[BK];
+    const Bitboard pawnTargets = state.bitboards[WN] | state.bitboards[BN]
+                               | state.bitboards[WR] | state.bitboards[BR];
 
     for (int piece = WP; piece <= BK; ++piece)
     {
@@ -173,67 +172,67 @@ ThreatFeatures NNUE::getThreatFeatures(const Position *pos)
             continue;
 
         const int attackerColor = Color[piece];
-        Bitboard attackingPieces = pos->state().bitboards[piece];
+        Bitboard attackingPieces = state.bitboards[piece];
 
         while (attackingPieces)
         {
             const Square from = popLsb(attackingPieces);
             // TODO: Finally create a uniform interface for this mess
             Bitboard targets = attackerType == PAWN
-                                   ? getPawnAttacks(from, attackerColor)
-                                   : pieceAttacks(attackerType, from, occ);
+                                   ? getPawnAttacks(from, attackerColor) & pawnTargets
+                                   : pieceAttacks(attackerType, from, occ) & occ & ~kings;
 
-            targets &= occ & ~kings;
             while (targets)
             {
                 const Square to = popLsb(targets);
-                const int victim = pos->PieceOn(to);
-                const int targetType = PieceType[victim];
-
-                if (TargetMap[attackerType][targetType] < 0)
-                    continue;
-
-                for (int perspective = WHITE; perspective <= BLACK; ++perspective)
-                {
-                    const int index = getThreatIndex(piece, victim, from, to, perspective, flip[perspective]);
-                    if (index < 0)
-                        continue;
-                    result.indices[perspective][result.count[perspective]++] = index;
-                }
+                const int victim = state.pieces[to];
+                const int index = getThreatIndex(piece, victim, from, to, side, flip);
+                if (index >= 0)
+                    indices[count++] = index;
             }
         }
     }
 
-    return result;
+    return count;
 }
 
-void NNUE::recordPieceAddedThreats(const Position *pos, const int piece, const int square,
-                                   ThreatAccumulator &accumulator)
+template <bool Add, bool ComputeXrays>
+void NNUE::recordPieceThreats(const Position *pos, const int piece, const int square,
+                              ThreatAccumulator &accumulator)
 {
     const Bitboard *bitboards = pos->state().bitboards;
     const Bitboard occupancy = pos->Occupancy(BOTH);
     // filter kings from the targets beforehand, as they aren't valid threat targets
     const Bitboard kings = getPieceBB(pos, KING);
     const int pieceType = PieceType[piece];
+    Bitboard diagonal = getBishopAttacks(square, occupancy);
+    Bitboard orthogonal = getRookAttacks(square, occupancy);
 
-    ThreatDelta *created = accumulator.added;
-    int &createdCount = accumulator.addedCount;
-    ThreatDelta *blocked = accumulator.removed;
-    int &blockedCount = accumulator.removedCount;
+    // Adding a piece blocks attacks through its square. Removing it uncovers them.
+    ThreatDelta *direct = Add ? accumulator.added : accumulator.removed;
+    int &directCount = Add ? accumulator.addedCount : accumulator.removedCount;
+    ThreatDelta *xray = Add ? accumulator.removed : accumulator.added;
+    int &xrayCount = Add ? accumulator.removedCount : accumulator.addedCount;
 
     // Kings don't generate threats so we can skip them
     if (pieceType != KING)
     {
-        // Add all the new threats created by the changed piece.
-        Bitboard attacked = (pieceType == PAWN
-                                 ? getPawnAttacks(square, Color[piece])
-                                 : pieceAttacks(pieceType, square, occupancy))
-                            & occupancy & ~kings;
+        // Record threats created by the changed piece.
+        const Bitboard targets = pieceType == PAWN
+                               ? bitboards[WN] | bitboards[BN] | bitboards[WR] | bitboards[BR]
+                               : occupancy & ~kings;
+
+        Bitboard attacked = (pieceType == BISHOP ? diagonal
+                           : pieceType == ROOK   ? orthogonal
+                           : pieceType == QUEEN  ? diagonal | orthogonal
+                           : pieceType == KNIGHT ? getKnightAttacks(square)
+                                                 : getPawnAttacks(square, Color[piece]))
+                          & targets;
 
         while (attacked)
         {
             const int to = popLsb(attacked);
-            created[createdCount++] = {
+            direct[directCount++] = {
                 static_cast<uint8_t>(piece),
                 static_cast<uint8_t>(square),
                 static_cast<uint8_t>(pos->PieceOn(to)),
@@ -241,14 +240,17 @@ void NNUE::recordPieceAddedThreats(const Position *pos, const int piece, const i
         }
 
         // Non slider threats against the changed piece. (we don't have to care about discovered or blocked threats)
-        Bitboard attackers = (getPawnAttacks(square, BLACK) & bitboards[WP])
-                           | (getPawnAttacks(square, WHITE) & bitboards[BP])
-                           | (getKnightAttacks(square) & (bitboards[WN] | bitboards[BN]));
+        Bitboard attackers = getKnightAttacks(square) & (bitboards[WN] | bitboards[BN]);
+
+        // Pre filter invalid pawn attacks based on the target map
+        if (TargetMap[PAWN][pieceType] >= 0)
+            attackers |= (getPawnAttacks(square, BLACK) & bitboards[WP]) |
+                         (getPawnAttacks(square, WHITE) & bitboards[BP]);
 
         while (attackers)
         {
             const int from = popLsb(attackers);
-            created[createdCount++] = {
+            direct[directCount++] = {
                 static_cast<uint8_t>(pos->PieceOn(from)),
                 static_cast<uint8_t>(from),
                 static_cast<uint8_t>(piece),
@@ -262,31 +264,32 @@ void NNUE::recordPieceAddedThreats(const Position *pos, const int piece, const i
     const Bitboard rooks = bitboards[WR] | bitboards[BR];
 
     // Find every bishop or queen that reaches the empty focus square.
-    Bitboard diagonal = getBishopAttacks(square, occupancy)
-                      & (bishops | queens);
-                      
+    diagonal &= bishops | queens;
+
     while (diagonal)
     {
         const int from = popLsb(diagonal);
         const int slider = pos->PieceOn(from);
 
-        // record the threat from the slider to the added piece
+        // Record the threat from the slider to the changed piece.
         if (pieceType != KING)
-            created[createdCount++] = {
+            direct[directCount++] = {
                 static_cast<uint8_t>(slider),
                 static_cast<uint8_t>(from),
                 static_cast<uint8_t>(piece),
                 static_cast<uint8_t>(square)};
 
-        // figure out what pieces lie behind the piece we added on the same diagonal
+        if constexpr (!ComputeXrays)
+            continue;
+
+        // Find the piece behind the changed square on the same diagonal.
         const Bitboard behind = getBishopAttacks(from, occupancy)
                               & ~getBishopAttacks(from, occupancy | squareBit)
                               & occupancy & ~kings;
-        // those attacks are not blocked by the newly added piece
         if (behind)
         {
             const int to = GetLsbIndex(behind);
-            blocked[blockedCount++] = {
+            xray[xrayCount++] = {
                 static_cast<uint8_t>(slider),
                 static_cast<uint8_t>(from),
                 static_cast<uint8_t>(pos->PieceOn(to)),
@@ -294,20 +297,22 @@ void NNUE::recordPieceAddedThreats(const Position *pos, const int piece, const i
         }
     }
 
-    // Repeat the same incoming/blocking calculation for rooks and queens.
-    Bitboard orthogonal = getRookAttacks(square, occupancy)
-                        & (rooks | queens);
+    // Repeat the same incoming and x-ray calculation for rooks and queens.
+    orthogonal &= rooks | queens;
     while (orthogonal)
     {
         const int from = popLsb(orthogonal);
         const int slider = pos->PieceOn(from);
 
         if (pieceType != KING)
-            created[createdCount++] = {
+            direct[directCount++] = {
                 static_cast<uint8_t>(slider),
                 static_cast<uint8_t>(from),
                 static_cast<uint8_t>(piece),
                 static_cast<uint8_t>(square)};
+
+        if constexpr (!ComputeXrays)
+            continue;
 
         const Bitboard behind = getRookAttacks(from, occupancy)
                               & ~getRookAttacks(from, occupancy | squareBit)
@@ -315,7 +320,7 @@ void NNUE::recordPieceAddedThreats(const Position *pos, const int piece, const i
         if (behind)
         {
             const int to = GetLsbIndex(behind);
-            blocked[blockedCount++] = {
+            xray[xrayCount++] = {
                 static_cast<uint8_t>(slider),
                 static_cast<uint8_t>(from),
                 static_cast<uint8_t>(pos->PieceOn(to)),
@@ -324,117 +329,10 @@ void NNUE::recordPieceAddedThreats(const Position *pos, const int piece, const i
     }
 }
 
-void NNUE::recordPieceRemovedThreats(const Position *pos, const int piece, const int square,
-                                     ThreatAccumulator &accumulator)
-{
-    const Bitboard *bitboards = pos->state().bitboards;
-    const Bitboard occupancy = pos->Occupancy(BOTH);
-    const Bitboard kings = getPieceBB(pos, KING);
-    const int pieceType = PieceType[piece];
-
-    ThreatDelta *destroyed = accumulator.removed;
-    int &destroyedCount = accumulator.removedCount;
-    ThreatDelta *uncovered = accumulator.added;
-    int &uncoveredCount = accumulator.addedCount;
-
-    // Kings don't generate threats so we can skip them.
-    if (pieceType != KING)
-    {
-        // Remove all threats that were made by the removed piece.
-        Bitboard attacked = (pieceType == PAWN
-                                 ? getPawnAttacks(square, Color[piece])
-                                 : pieceAttacks(pieceType, square, occupancy))
-                            & occupancy & ~kings;
-
-        while (attacked)
-        {
-            const int to = popLsb(attacked);
-            destroyed[destroyedCount++] = {
-                static_cast<uint8_t>(piece),
-                static_cast<uint8_t>(square),
-                static_cast<uint8_t>(pos->PieceOn(to)),
-                static_cast<uint8_t>(to)};
-        }
-
-        // Remove pawn and knight threats against the removed piece.
-        Bitboard attackers = (getPawnAttacks(square, BLACK) & bitboards[WP])
-                           | (getPawnAttacks(square, WHITE) & bitboards[BP])
-                           | (getKnightAttacks(square) & (bitboards[WN] | bitboards[BN]));
-
-        while (attackers)
-        {
-            const int from = popLsb(attackers);
-            destroyed[destroyedCount++] = {
-                static_cast<uint8_t>(pos->PieceOn(from)),
-                static_cast<uint8_t>(from),
-                static_cast<uint8_t>(piece),
-                static_cast<uint8_t>(square)};
-        }
-    }
-
-    const Bitboard squareBit = 1ULL << square;
-    const Bitboard queens = bitboards[WQ] | bitboards[BQ];
-
-    // Find every bishop or queen that reached the removed piece.
-    Bitboard diagonal = getBishopAttacks(square, occupancy)
-                      & (bitboards[WB] | bitboards[BB] | queens);
-    while (diagonal)
-    {
-        const int from = popLsb(diagonal);
-        const int slider = pos->PieceOn(from);
-
-        if (pieceType != KING)
-            destroyed[destroyedCount++] = {
-                static_cast<uint8_t>(slider),
-                static_cast<uint8_t>(from),
-                static_cast<uint8_t>(piece),
-                static_cast<uint8_t>(square)};
-
-        // Removing the piece uncovers the slider's threat against the occupied
-        // square behind it.
-        const Bitboard behind = getBishopAttacks(from, occupancy)
-                              & ~getBishopAttacks(from, occupancy | squareBit)
-                              & occupancy & ~kings;
-        if (behind)
-        {
-            const int to = GetLsbIndex(behind);
-            uncovered[uncoveredCount++] = {
-                static_cast<uint8_t>(slider),
-                static_cast<uint8_t>(from),
-                static_cast<uint8_t>(pos->PieceOn(to)),
-                static_cast<uint8_t>(to)};
-        }
-    }
-
-    // Repeat the same destroyed/uncovered calculation for rooks and queens.
-    Bitboard orthogonal = getRookAttacks(square, occupancy)
-                        & (bitboards[WR] | bitboards[BR] | queens);
-    while (orthogonal)
-    {
-        const int from = popLsb(orthogonal);
-        const int slider = pos->PieceOn(from);
-
-        if (pieceType != KING)
-            destroyed[destroyedCount++] = {
-                static_cast<uint8_t>(slider),
-                static_cast<uint8_t>(from),
-                static_cast<uint8_t>(piece),
-                static_cast<uint8_t>(square)};
-
-        const Bitboard behind = getRookAttacks(from, occupancy)
-                              & ~getRookAttacks(from, occupancy | squareBit)
-                              & occupancy & ~kings;
-        if (behind)
-        {
-            const int to = GetLsbIndex(behind);
-            uncovered[uncoveredCount++] = {
-                static_cast<uint8_t>(slider),
-                static_cast<uint8_t>(from),
-                static_cast<uint8_t>(pos->PieceOn(to)),
-                static_cast<uint8_t>(to)};
-        }
-    }
-}
+template void NNUE::recordPieceThreats<true, true>(const Position *, int, int, ThreatAccumulator &);
+template void NNUE::recordPieceThreats<false, true>(const Position *, int, int, ThreatAccumulator &);
+template void NNUE::recordPieceThreats<true, false>(const Position *, int, int, ThreatAccumulator &);
+template void NNUE::recordPieceThreats<false, false>(const Position *, int, int, ThreatAccumulator &);
 
 // Collect pairs involving changed pawns; pass all pawns for a full refresh.
 static int getPawnPairFeatures(const Bitboard whitePawns, const Bitboard blackPawns, Bitboard changed,
@@ -490,13 +388,10 @@ void NNUE::updateThreatAccumulators(Position *pos)
         if (!pos->threatAccumulators[ply].computed[side])
         {
             ThreatAccumulator &accumulator = pos->threatAccumulators[ply];
-            pos->history.head = ply;
-            ThreatFeatures threats = getThreatFeatures(pos);
-            pos->history.head = head;
-
-            uint16_t *indices = threats.indices[side];
-            int count = threats.count[side];
-            const Bitboard *bitboards = pos->history.boardStateHistory[ply].bitboards;
+            const BoardState &state = pos->history.boardStateHistory[ply];
+            uint16_t indices[MAX_THREAT_FEATURES + MAX_PAWN_PAIR_FEATURES];
+            int count = getThreatFeatures(state, side, flip, indices);
+            const Bitboard *bitboards = state.bitboards;
             count += getPawnPairFeatures(bitboards[WP], bitboards[BP], bitboards[WP] | bitboards[BP],
                                         side, flip, indices + count);
 
@@ -571,16 +466,16 @@ void NNUE::updateThreatAccumulators(Position *pos)
 
                 for (int i = 0; i < addCount; ++i)
                 {
-                    const vepi16 *row = reinterpret_cast<const vepi16 *>(&net->ThreatWeights[size_t(adds[i]) * L1_SIZE + b]);
+                    const vepi8h *row = reinterpret_cast<const vepi8h *>(&net->ThreatWeights[size_t(adds[i]) * L1_SIZE + b]);
                     for (int j = 0; j < NUM_REGI; ++j)
-                        acc[j] = vec_add_epi16(acc[j], row[j]);
+                        acc[j] = vec_add_epi16(acc[j], vec_cvtepi8_epi16(row[j]));
                 }
 
                 for (int i = 0; i < subCount; ++i)
                 {
-                    const vepi16 *row = reinterpret_cast<const vepi16 *>(&net->ThreatWeights[size_t(subs[i]) * L1_SIZE + b]);
+                    const vepi8h *row = reinterpret_cast<const vepi8h *>(&net->ThreatWeights[size_t(subs[i]) * L1_SIZE + b]);
                     for (int j = 0; j < NUM_REGI; ++j)
-                        acc[j] = vec_sub_epi16(acc[j], row[j]);
+                        acc[j] = vec_sub_epi16(acc[j], vec_cvtepi8_epi16(row[j]));
                 }
 
                 vepi16 *dstPtr = reinterpret_cast<vepi16 *>(&dst[b]);
@@ -612,23 +507,15 @@ void NNUE::updateThreatAccumulators(Position *pos)
     }
 }
 
-// does FT activate for one pov at a time
-void NNUE::povActivateAffine(Position *pos, NNUE::FinnyTable *FinnyPointer, const int side,
-                             const PovAccumulator &threatValues, uint16_t *base,
-                             uint16_t *nnzIndices, int &nnzCount, uint8_t *output)
+void NNUE::refreshPsqt(const Bitboard *bitboards, FinnyTableEntry &cachedEntry, int side, int kingBucket, bool flip)
 {
-    const int kingSq = KingSQ(pos, side);
-    const bool flip = get_file[kingSq] > 3;
-    const int kingBucket = getBucket(kingSq, side);
-    FinnyTableEntry &cachedEntry = (*FinnyPointer)[side][kingBucket][flip];
-
     size_t add[32], remove[32]; // Max add or remove is 32 unless illegal position
     size_t addCnt = 0, removeCnt = 0;
 
     for (int piece = WP; piece <= BK; piece++)
     {
-        Bitboard added = pos->state().bitboards[piece] & ~cachedEntry.occupancies[piece];
-        Bitboard removed = cachedEntry.occupancies[piece] & ~pos->state().bitboards[piece];
+        Bitboard added = bitboards[piece] & ~cachedEntry.occupancies[piece];
+        Bitboard removed = cachedEntry.occupancies[piece] & ~bitboards[piece];
         while (added)
         {
             int square = popLsb(added);
@@ -641,24 +528,18 @@ void NNUE::povActivateAffine(Position *pos, NNUE::FinnyTable *FinnyPointer, cons
             remove[removeCnt++] = getPsqtIndex(piece, square, side, kingBucket, flip);
         }
 
-        cachedEntry.occupancies[piece] = pos->state().bitboards[piece];
+        cachedEntry.occupancies[piece] = bitboards[piece];
     }
 
     NNUE::PovAccumulator &accumCache = cachedEntry.accumCache;
 
 #if defined(USE_SIMD)
 
-    // Prefer 8 registers, reducing the tile to divide the accumulator half exactly.
     constexpr int NUM_REGI = std::gcd(8, (L1_SIZE / 2) / FT_CHUNK_SIZE);
     static_assert(NUM_REGI % 2 == 0 && (L1_SIZE / 2) % (NUM_REGI * FT_CHUNK_SIZE) == 0);
 
-    const vepi16 Zero = vec_zero_epi16();
-    const vepi16 One = vec_set1_epi16(FT_QUANT);
-    const v128i LookupIncr = vec128_set1_epi16(8);
-
     const size_t minCnt = std::min(addCnt, removeCnt);
 
-    v128i baseVec = vec128_loadu_epi16(reinterpret_cast<const v128i *>(base));
     for (int b = 0; b < L1_SIZE / 2; b += NUM_REGI * FT_CHUNK_SIZE)
     {
 
@@ -715,13 +596,106 @@ void NNUE::povActivateAffine(Position *pos, NNUE::FinnyTable *FinnyPointer, cons
             accPtr0[j] = acc0[j];
             accPtr1[j] = acc1[j];
         }
+    }
+#else
+    for (size_t i = 0; i < addCnt; ++i)
+        for (int j = 0; j < L1_SIZE; ++j)
+            accumCache[j] += net->FTWeights[add[i] + j];
+    for (size_t i = 0; i < removeCnt; ++i)
+        for (int j = 0; j < L1_SIZE; ++j)
+            accumCache[j] -= net->FTWeights[remove[i] + j];
+#endif
+}
 
+const NNUE::PovAccumulator &NNUE::updatePsqtAccumulator(Position *pos, FinnyTable *FinnyPointer, const int side)
+{
+    const int head = pos->history.head;
+    auto &stack = pos->psqtAccumulators;
+    if (stack[head].computed[side])
+        return stack[head].values[side];
+
+    int ply = head;
+    while (ply > 0 && !stack[ply].computed[side] && !stack[ply].needsRefresh[side])
+        --ply;
+
+    const int kingSq = KingSQ(pos, side);
+    const bool flip = get_file[kingSq] > 3;
+    const int kingBucket = getBucket(kingSq, side);
+    if (!stack[ply].computed[side])
+    {
+        FinnyTableEntry &entry = (*FinnyPointer)[side][kingBucket][flip];
+        refreshPsqt(pos->history.boardStateHistory[ply].bitboards, entry, side, kingBucket, flip);
+        stack[ply].values[side] = entry.accumCache;
+        stack[ply].computed[side] = true;
+    }
+
+    const auto row = [&](PsqtDelta delta) {
+        return &net->FTWeights[getPsqtIndex(delta.piece, delta.square, side, kingBucket, flip)];
+    };
+    for (++ply; ply <= head; ++ply)
+    {
+        PsqtAccumulator &acc = stack[ply];
+        const auto &src = stack[ply - 1].values[side];
+        auto &dst = acc.values[side];
+        if (!acc.addedCount)
+        {
+            dst = src;
+            acc.computed[side] = true;
+            continue;
+        }
+
+        const int16_t *add = row(acc.added[0]);
+        const int16_t *sub = row(acc.removed[0]);
+        if (acc.removedCount == 1)
+            for (int i = 0; i < L1_SIZE; ++i)
+                dst[i] = src[i] + add[i] - sub[i];
+        else if (acc.addedCount == 1)
+        {
+            const int16_t *sub2 = row(acc.removed[1]);
+            for (int i = 0; i < L1_SIZE; ++i)
+                dst[i] = src[i] + add[i] - sub[i] - sub2[i];
+        }
+        else
+        {
+            const int16_t *add2 = row(acc.added[1]);
+            const int16_t *sub2 = row(acc.removed[1]);
+            for (int i = 0; i < L1_SIZE; ++i)
+                dst[i] = src[i] + add[i] - sub[i] + add2[i] - sub2[i];
+        }
+        acc.computed[side] = true;
+    }
+    return stack[head].values[side];
+}
+
+// does FT activate for one pov at a time
+void NNUE::povActivateAffine(Position *pos, NNUE::FinnyTable *FinnyPointer, const int side,
+                             const PovAccumulator &threatValues, uint16_t *base,
+                             uint16_t *nnzIndices, int &nnzCount, uint8_t *output)
+{
+    const PovAccumulator &accumCache = updatePsqtAccumulator(pos, FinnyPointer, side);
+
+#if defined(USE_SIMD)
+
+    // Prefer 8 registers, reducing the tile to divide the accumulator half exactly.
+    constexpr int NUM_REGI = std::gcd(8, (L1_SIZE / 2) / FT_CHUNK_SIZE);
+    static_assert(NUM_REGI % 2 == 0 && (L1_SIZE / 2) % (NUM_REGI * FT_CHUNK_SIZE) == 0);
+
+    const vepi16 Zero = vec_zero_epi16();
+    const vepi16 One = vec_set1_epi16(FT_QUANT);
+    const v128i LookupIncr = vec128_set1_epi16(8);
+
+    v128i baseVec = vec128_loadu_epi16(reinterpret_cast<const v128i *>(base));
+    for (int b = 0; b < L1_SIZE / 2; b += NUM_REGI * FT_CHUNK_SIZE)
+    {
+        const vepi16 *psqt0 = reinterpret_cast<const vepi16 *>(&accumCache[b]);
+        const vepi16 *psqt1 = reinterpret_cast<const vepi16 *>(&accumCache[b + L1_SIZE / 2]);
+        vepi16 acc0[NUM_REGI], acc1[NUM_REGI];
         const vepi16 *threat0 = reinterpret_cast<const vepi16 *>(&threatValues[b]);
         const vepi16 *threat1 = reinterpret_cast<const vepi16 *>(&threatValues[b + L1_SIZE / 2]);
         for (int j = 0; j < NUM_REGI; ++j)
         {
-            acc0[j] = vec_add_epi16(acc0[j], threat0[j]);
-            acc1[j] = vec_add_epi16(acc1[j], threat1[j]);
+            acc0[j] = vec_add_epi16(psqt0[j], threat0[j]);
+            acc1[j] = vec_add_epi16(psqt1[j], threat1[j]);
         }
 
         for (int i = 0; i < NUM_REGI; i += 2)
@@ -774,36 +748,6 @@ void NNUE::povActivateAffine(Position *pos, NNUE::FinnyTable *FinnyPointer, cons
     vec128_storeu_epi16(reinterpret_cast<v128i *>(base), baseVec);
 
 #else
-    const size_t minCnt = std::min(addCnt, removeCnt);
-
-    for (size_t i = 0; i < minCnt; ++i)
-    {
-        const auto added = add[i];
-        const auto removed = remove[i];
-        for (int j = 0; j < L1_SIZE; ++j)
-        {
-            accumCache[j] += net->FTWeights[added + j] - net->FTWeights[removed + j];
-        }
-    }
-
-    for (size_t i = minCnt; i < addCnt; ++i)
-    {
-        const auto added = add[i];
-        for (int j = 0; j < L1_SIZE; ++j)
-        {
-            accumCache[j] += net->FTWeights[added + j];
-        }
-    }
-
-    for (size_t i = minCnt; i < removeCnt; ++i)
-    {
-        const auto removed = remove[i];
-        for (int j = 0; j < L1_SIZE; ++j)
-        {
-            accumCache[j] -= net->FTWeights[removed + j];
-        }
-    }
-
     for (int i = 0; i < L1_SIZE / 2; ++i)
     {
         const int32_t value0 = accumCache[i] + threatValues[i];
